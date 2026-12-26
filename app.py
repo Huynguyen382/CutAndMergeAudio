@@ -1,0 +1,922 @@
+"""Modern GUI application for cutting and merging MP3 files."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import threading
+import tkinter as tk
+from pathlib import Path
+from tkinter import filedialog, messagebox
+from typing import Optional
+
+import customtkinter as ctk
+
+from audio_engine import (
+    AudioEngineError,
+    AudioInfo,
+    AudioPlayer,
+    cut_mp3,
+    format_time,
+    get_audio_info,
+    merge_mp3,
+    parse_time,
+)
+
+APP_TITLE = "Cut & Merge MP3"
+APP_SUBTITLE = "Công cụ cắt & ghép nối tiếp file MP3 đơn giản, nhanh chóng"
+BITRATE_OPTIONS = ["128k", "192k", "256k", "320k"]
+
+
+def open_folder_and_select(file_path: str) -> None:
+    """Open the containing folder in the system file manager."""
+    abs_path = os.path.abspath(file_path)
+    if sys.platform == "win32":
+        if os.path.isfile(abs_path):
+            subprocess.Popen(["explorer", "/select,", abs_path])
+        else:
+            subprocess.Popen(["explorer", os.path.dirname(abs_path)])
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", "-R", abs_path])
+    else:
+        subprocess.Popen(["xdg-open", os.path.dirname(abs_path)])
+
+
+class CutMergeApp(ctk.CTk):
+    def __init__(self) -> None:
+        super().__init__()
+
+        ctk.set_appearance_mode("System")
+        ctk.set_default_color_theme("blue")
+
+        self.title(APP_TITLE)
+        self.geometry("920x700")
+        self.minsize(820, 620)
+
+        # State
+        self.player = AudioPlayer()
+        self.cut_info: Optional[AudioInfo] = None
+        self.merge_items: list[AudioInfo] = []
+        self.is_busy = False
+        self._slider_dragging = False
+        self._poll_job: Optional[str] = None
+        self._last_cut_output: Optional[str] = None
+        self._last_merge_output: Optional[str] = None
+
+        self._build_layout()
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    # ------------------------------------------------------------------ Layout
+    def _build_layout(self) -> None:
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(1, weight=1)
+
+        # Header
+        header = ctk.CTkFrame(self, fg_color="transparent")
+        header.grid(row=0, column=0, sticky="ew", padx=20, pady=(16, 6))
+        header.grid_columnconfigure(0, weight=1)
+
+        title_frame = ctk.CTkFrame(header, fg_color="transparent")
+        title_frame.grid(row=0, column=0, sticky="w")
+
+        ctk.CTkLabel(
+            title_frame,
+            text="🎵  Cut & Merge MP3",
+            font=ctk.CTkFont(size=24, weight="bold"),
+        ).pack(anchor="w")
+        ctk.CTkLabel(
+            title_frame,
+            text=APP_SUBTITLE,
+            font=ctk.CTkFont(size=12),
+            text_color=("gray40", "gray70"),
+        ).pack(anchor="w")
+
+        theme_frame = ctk.CTkFrame(header, fg_color="transparent")
+        theme_frame.grid(row=0, column=1, sticky="e")
+        ctk.CTkLabel(theme_frame, text="Giao diện:", font=ctk.CTkFont(size=12)).pack(
+            side="left", padx=(0, 8)
+        )
+        self.theme_menu = ctk.CTkOptionMenu(
+            theme_frame,
+            values=["System", "Dark", "Light"],
+            width=100,
+            command=lambda mode: ctk.set_appearance_mode(mode),
+        )
+        self.theme_menu.set("System")
+        self.theme_menu.pack(side="left")
+
+        # Tabs
+        self.tabview = ctk.CTkTabview(self, corner_radius=12)
+        self.tabview.grid(row=1, column=0, sticky="nsew", padx=20, pady=(4, 8))
+        self.tab_cut = self.tabview.add("  ✂️  Cắt file MP3  ")
+        self.tab_merge = self.tabview.add("  🔗  Ghép file MP3  ")
+
+        self._build_cut_tab()
+        self._build_merge_tab()
+
+        # Status bar
+        status_bar = ctk.CTkFrame(self, height=34, corner_radius=8)
+        status_bar.grid(row=2, column=0, sticky="ew", padx=20, pady=(0, 14))
+        status_bar.grid_columnconfigure(0, weight=1)
+
+        self.status_var = tk.StringVar(value="Sẵn sàng.")
+        self.status_label = ctk.CTkLabel(
+            status_bar,
+            textvariable=self.status_var,
+            font=ctk.CTkFont(size=12),
+            anchor="w",
+        )
+        self.status_label.grid(row=0, column=0, sticky="ew", padx=12, pady=6)
+
+        self.progress = ctk.CTkProgressBar(status_bar, mode="indeterminate", width=180)
+        self.progress.grid(row=0, column=1, padx=12, pady=6)
+        self.progress.grid_remove()
+
+    # ----------------------------------------------------------------- Cut Tab
+    def _build_cut_tab(self) -> None:
+        tab = self.tab_cut
+        tab.grid_columnconfigure(0, weight=1)
+
+        # File input section
+        input_card = ctk.CTkFrame(tab, corner_radius=10)
+        input_card.grid(row=0, column=0, sticky="ew", padx=8, pady=(8, 6))
+        input_card.grid_columnconfigure(1, weight=1)
+
+        ctk.CTkLabel(
+            input_card,
+            text="File MP3 nguồn:",
+            font=ctk.CTkFont(size=13, weight="bold"),
+        ).grid(row=0, column=0, padx=(14, 8), pady=(12, 6), sticky="w")
+
+        self.cut_input_var = tk.StringVar()
+        ctk.CTkEntry(
+            input_card,
+            textvariable=self.cut_input_var,
+            placeholder_text="Chọn file MP3 cần cắt...",
+            state="readonly",
+        ).grid(row=0, column=1, padx=4, pady=(12, 6), sticky="ew")
+
+        ctk.CTkButton(
+            input_card,
+            text="Chọn file...",
+            width=120,
+            command=self._choose_cut_input,
+        ).grid(row=0, column=2, padx=(6, 14), pady=(12, 6))
+
+        self.cut_info_var = tk.StringVar(value="Chưa chọn file MP3.")
+        ctk.CTkLabel(
+            input_card,
+            textvariable=self.cut_info_var,
+            font=ctk.CTkFont(size=12),
+            text_color=("gray35", "gray70"),
+        ).grid(row=1, column=0, columnspan=3, padx=14, pady=(0, 12), sticky="w")
+
+        # Preview player card
+        player_card = ctk.CTkFrame(tab, corner_radius=10)
+        player_card.grid(row=1, column=0, sticky="ew", padx=8, pady=6)
+        player_card.grid_columnconfigure(1, weight=1)
+
+        ctk.CTkLabel(
+            player_card,
+            text="Nghe thử & chọn mốc cắt",
+            font=ctk.CTkFont(size=13, weight="bold"),
+        ).grid(row=0, column=0, columnspan=3, padx=14, pady=(10, 4), sticky="w")
+
+        self.play_time_var = tk.StringVar(value="00:00:00.000")
+        ctk.CTkLabel(
+            player_card,
+            textvariable=self.play_time_var,
+            font=ctk.CTkFont(family="Consolas", size=12),
+            width=105,
+        ).grid(row=1, column=0, padx=(14, 6), pady=4)
+
+        self.play_slider = ctk.CTkSlider(
+            player_card,
+            from_=0,
+            to=100,
+            command=self._on_play_slider_move,
+        )
+        self.play_slider.set(0)
+        self.play_slider.grid(row=1, column=1, padx=4, pady=4, sticky="ew")
+        self.play_slider.bind("<ButtonPress-1>", lambda _e: self._set_slider_dragging(True))
+        self.play_slider.bind("<ButtonRelease-1>", self._on_play_slider_release)
+
+        self.play_total_var = tk.StringVar(value="00:00:00.000")
+        ctk.CTkLabel(
+            player_card,
+            textvariable=self.play_total_var,
+            font=ctk.CTkFont(family="Consolas", size=12),
+            width=105,
+        ).grid(row=1, column=2, padx=(6, 14), pady=4)
+
+        ctrl_row = ctk.CTkFrame(player_card, fg_color="transparent")
+        ctrl_row.grid(row=2, column=0, columnspan=3, sticky="ew", padx=14, pady=(4, 12))
+
+        self.btn_play = ctk.CTkButton(
+            ctrl_row, text="▶  Phát", width=95, command=self._toggle_play, state="disabled"
+        )
+        self.btn_play.pack(side="left", padx=(0, 6))
+
+        self.btn_stop = ctk.CTkButton(
+            ctrl_row,
+            text="⏹  Dừng",
+            width=95,
+            fg_color=("gray65", "gray30"),
+            hover_color=("gray55", "gray40"),
+            command=self._stop_play,
+            state="disabled",
+        )
+        self.btn_stop.pack(side="left", padx=(0, 16))
+
+        self.btn_mark_start = ctk.CTkButton(
+            ctrl_row,
+            text="⇤ Lấy mốc bắt đầu",
+            width=145,
+            command=self._mark_current_as_start,
+            state="disabled",
+        )
+        self.btn_mark_start.pack(side="left", padx=(0, 6))
+
+        self.btn_mark_end = ctk.CTkButton(
+            ctrl_row,
+            text="⇥ Lấy mốc kết thúc",
+            width=145,
+            command=self._mark_current_as_end,
+            state="disabled",
+        )
+        self.btn_mark_end.pack(side="left")
+
+        # Cut range card
+        range_card = ctk.CTkFrame(tab, corner_radius=10)
+        range_card.grid(row=2, column=0, sticky="ew", padx=8, pady=6)
+        range_card.grid_columnconfigure((1, 3), weight=1)
+
+        ctk.CTkLabel(
+            range_card,
+            text="Khoảng thời gian cắt (HH:MM:SS.mmm hoặc giây)",
+            font=ctk.CTkFont(size=13, weight="bold"),
+        ).grid(row=0, column=0, columnspan=4, padx=14, pady=(10, 6), sticky="w")
+
+        ctk.CTkLabel(range_card, text="Bắt đầu:").grid(row=1, column=0, padx=(14, 6), pady=4, sticky="w")
+        self.start_var = tk.StringVar(value="00:00:00.000")
+        self.start_entry = ctk.CTkEntry(
+            range_card, textvariable=self.start_var, font=ctk.CTkFont(family="Consolas", size=13)
+        )
+        self.start_entry.grid(row=1, column=1, padx=4, pady=4, sticky="ew")
+        self.start_entry.bind("<FocusOut>", lambda _e: self._sync_range_from_entries())
+        self.start_entry.bind("<Return>", lambda _e: self._sync_range_from_entries())
+
+        ctk.CTkLabel(range_card, text="Kết thúc:").grid(row=1, column=2, padx=(14, 6), pady=4, sticky="w")
+        self.end_var = tk.StringVar(value="00:00:00.000")
+        self.end_entry = ctk.CTkEntry(
+            range_card, textvariable=self.end_var, font=ctk.CTkFont(family="Consolas", size=13)
+        )
+        self.end_entry.grid(row=1, column=3, padx=(4, 14), pady=4, sticky="ew")
+        self.end_entry.bind("<FocusOut>", lambda _e: self._sync_range_from_entries())
+        self.end_entry.bind("<Return>", lambda _e: self._sync_range_from_entries())
+
+        self.cut_duration_var = tk.StringVar(value="Độ dài đoạn cắt: --")
+        ctk.CTkLabel(
+            range_card,
+            textvariable=self.cut_duration_var,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            text_color=("#1f6aa5", "#60a5fa"),
+        ).grid(row=2, column=0, columnspan=4, padx=14, pady=(4, 10), sticky="w")
+
+        # Options card
+        opt_card = ctk.CTkFrame(tab, corner_radius=10)
+        opt_card.grid(row=3, column=0, sticky="ew", padx=8, pady=6)
+        opt_card.grid_columnconfigure(1, weight=1)
+
+        ctk.CTkLabel(
+            opt_card,
+            text="Tùy chọn xuất file",
+            font=ctk.CTkFont(size=13, weight="bold"),
+        ).grid(row=0, column=0, columnspan=4, padx=14, pady=(10, 6), sticky="w")
+
+        self.cut_reencode_var = tk.BooleanVar(value=True)
+        ctk.CTkCheckBox(
+            opt_card,
+            text="Cắt chính xác (Re-encode)",
+            variable=self.cut_reencode_var,
+        ).grid(row=1, column=0, padx=14, pady=4, sticky="w")
+
+        br_row = ctk.CTkFrame(opt_card, fg_color="transparent")
+        br_row.grid(row=1, column=1, columnspan=3, sticky="w", padx=8, pady=4)
+        ctk.CTkLabel(br_row, text="Bitrate:").pack(side="left", padx=(0, 6))
+        self.cut_bitrate_var = tk.StringVar(value="192k")
+        ctk.CTkOptionMenu(
+            br_row, values=BITRATE_OPTIONS, variable=self.cut_bitrate_var, width=90
+        ).pack(side="left", padx=(0, 18))
+
+        ctk.CTkLabel(br_row, text="Fade in (s):").pack(side="left", padx=(0, 6))
+        self.fade_in_var = tk.StringVar(value="0")
+        ctk.CTkEntry(br_row, textvariable=self.fade_in_var, width=55).pack(side="left", padx=(0, 14))
+
+        ctk.CTkLabel(br_row, text="Fade out (s):").pack(side="left", padx=(0, 6))
+        self.fade_out_var = tk.StringVar(value="0")
+        ctk.CTkEntry(br_row, textvariable=self.fade_out_var, width=55).pack(side="left")
+
+        ctk.CTkLabel(opt_card, text="Lưu file mới:").grid(
+            row=2, column=0, padx=(14, 6), pady=(8, 12), sticky="w"
+        )
+        self.cut_output_var = tk.StringVar()
+        ctk.CTkEntry(
+            opt_card,
+            textvariable=self.cut_output_var,
+            placeholder_text="Chọn đường dẫn lưu file MP3 sau khi cắt...",
+        ).grid(row=2, column=1, columnspan=2, padx=4, pady=(8, 12), sticky="ew")
+        ctk.CTkButton(
+            opt_card,
+            text="Chọn nơi lưu...",
+            width=120,
+            command=self._choose_cut_output,
+        ).grid(row=2, column=3, padx=(6, 14), pady=(8, 12))
+
+        # Action row
+        action_row = ctk.CTkFrame(tab, fg_color="transparent")
+        action_row.grid(row=4, column=0, sticky="ew", padx=8, pady=(8, 6))
+        action_row.grid_columnconfigure(0, weight=1)
+
+        self.btn_cut = ctk.CTkButton(
+            action_row,
+            text="✂️  Cắt và lưu file MP3",
+            height=44,
+            font=ctk.CTkFont(size=15, weight="bold"),
+            command=self._start_cut,
+        )
+        self.btn_cut.grid(row=0, column=0, sticky="ew", padx=(0, 8))
+
+        self.btn_cut_open = ctk.CTkButton(
+            action_row,
+            text="Mở thư mục",
+            width=120,
+            height=44,
+            fg_color=("gray65", "gray30"),
+            hover_color=("gray55", "gray40"),
+            command=lambda: self._last_cut_output and open_folder_and_select(self._last_cut_output),
+            state="disabled",
+        )
+        self.btn_cut_open.grid(row=0, column=1)
+
+    # --------------------------------------------------------------- Merge Tab
+    def _build_merge_tab(self) -> None:
+        tab = self.tab_merge
+        tab.grid_columnconfigure(0, weight=1)
+        tab.grid_rowconfigure(1, weight=1)
+
+        # Toolbar
+        toolbar = ctk.CTkFrame(tab, corner_radius=10)
+        toolbar.grid(row=0, column=0, sticky="ew", padx=8, pady=(8, 6))
+
+        ctk.CTkButton(
+            toolbar, text="➕  Thêm file MP3", width=140, command=self._add_merge_files
+        ).pack(side="left", padx=(10, 6), pady=8)
+
+        ctk.CTkButton(
+            toolbar,
+            text="↑  Lên",
+            width=75,
+            fg_color=("gray65", "gray30"),
+            hover_color=("gray55", "gray40"),
+            command=lambda: self._move_merge_item(-1),
+        ).pack(side="left", padx=4, pady=8)
+
+        ctk.CTkButton(
+            toolbar,
+            text="↓  Xuống",
+            width=85,
+            fg_color=("gray65", "gray30"),
+            hover_color=("gray55", "gray40"),
+            command=lambda: self._move_merge_item(1),
+        ).pack(side="left", padx=4, pady=8)
+
+        ctk.CTkButton(
+            toolbar,
+            text="🗑  Xóa mục chọn",
+            width=125,
+            fg_color=("#dc2626", "#991b1b"),
+            hover_color=("#b91c1c", "#7f1d1d"),
+            command=self._remove_selected_merge_files,
+        ).pack(side="left", padx=4, pady=8)
+
+        ctk.CTkButton(
+            toolbar,
+            text="Xóa tất cả",
+            width=95,
+            fg_color=("gray65", "gray30"),
+            hover_color=("gray55", "gray40"),
+            command=self._clear_merge_files,
+        ).pack(side="left", padx=4, pady=8)
+
+        self.merge_summary_var = tk.StringVar(value="0 file  •  Tổng: 00:00")
+        ctk.CTkLabel(
+            toolbar,
+            textvariable=self.merge_summary_var,
+            font=ctk.CTkFont(size=12, weight="bold"),
+        ).pack(side="right", padx=14, pady=8)
+
+        # Listbox container
+        list_card = ctk.CTkFrame(tab, corner_radius=10)
+        list_card.grid(row=1, column=0, sticky="nsew", padx=8, pady=6)
+        list_card.grid_columnconfigure(0, weight=1)
+        list_card.grid_rowconfigure(0, weight=1)
+
+        self.merge_listbox = tk.Listbox(
+            list_card,
+            selectmode=tk.EXTENDED,
+            font=("Consolas", 11),
+            activestyle="none",
+            borderwidth=0,
+            highlightthickness=0,
+            bg="#1f2937",
+            fg="#f3f4f6",
+            selectbackground="#2563eb",
+            selectforeground="#ffffff",
+        )
+        self.merge_listbox.grid(row=0, column=0, sticky="nsew", padx=(10, 0), pady=10)
+
+        scrollbar = ctk.CTkScrollbar(list_card, command=self.merge_listbox.yview)
+        scrollbar.grid(row=0, column=1, sticky="ns", padx=(4, 10), pady=10)
+        self.merge_listbox.configure(yscrollcommand=scrollbar.set)
+
+        # Options card
+        opt_card = ctk.CTkFrame(tab, corner_radius=10)
+        opt_card.grid(row=2, column=0, sticky="ew", padx=8, pady=6)
+        opt_card.grid_columnconfigure(1, weight=1)
+
+        opts_top = ctk.CTkFrame(opt_card, fg_color="transparent")
+        opts_top.grid(row=0, column=0, columnspan=3, sticky="ew", padx=14, pady=(10, 4))
+
+        self.merge_reencode_var = tk.BooleanVar(value=True)
+        ctk.CTkCheckBox(
+            opts_top,
+            text="Tương thích cao (Re-encode)",
+            variable=self.merge_reencode_var,
+        ).pack(side="left", padx=(0, 16))
+
+        self.merge_normalize_var = tk.BooleanVar(value=False)
+        ctk.CTkCheckBox(
+            opts_top,
+            text="Chuẩn hóa âm lượng",
+            variable=self.merge_normalize_var,
+        ).pack(side="left", padx=(0, 18))
+
+        ctk.CTkLabel(opts_top, text="Bitrate:").pack(side="left", padx=(0, 6))
+        self.merge_bitrate_var = tk.StringVar(value="192k")
+        ctk.CTkOptionMenu(
+            opts_top, values=BITRATE_OPTIONS, variable=self.merge_bitrate_var, width=85
+        ).pack(side="left", padx=(0, 16))
+
+        ctk.CTkLabel(opts_top, text="Nghỉ giữa file (s):").pack(side="left", padx=(0, 6))
+        self.silence_gap_var = tk.StringVar(value="0")
+        ctk.CTkEntry(opts_top, textvariable=self.silence_gap_var, width=55).pack(side="left")
+
+        ctk.CTkLabel(opt_card, text="Lưu file mới:").grid(
+            row=1, column=0, padx=(14, 6), pady=(8, 12), sticky="w"
+        )
+        self.merge_output_var = tk.StringVar()
+        ctk.CTkEntry(
+            opt_card,
+            textvariable=self.merge_output_var,
+            placeholder_text="Chọn đường dẫn lưu file MP3 sau khi ghép...",
+        ).grid(row=1, column=1, padx=4, pady=(8, 12), sticky="ew")
+        ctk.CTkButton(
+            opt_card,
+            text="Chọn nơi lưu...",
+            width=120,
+            command=self._choose_merge_output,
+        ).grid(row=1, column=2, padx=(6, 14), pady=(8, 12))
+
+        # Action row
+        action_row = ctk.CTkFrame(tab, fg_color="transparent")
+        action_row.grid(row=3, column=0, sticky="ew", padx=8, pady=(6, 6))
+        action_row.grid_columnconfigure(0, weight=1)
+
+        self.btn_merge = ctk.CTkButton(
+            action_row,
+            text="🔗  Ghép và lưu file MP3",
+            height=44,
+            font=ctk.CTkFont(size=15, weight="bold"),
+            command=self._start_merge,
+        )
+        self.btn_merge.grid(row=0, column=0, sticky="ew", padx=(0, 8))
+
+        self.btn_merge_open = ctk.CTkButton(
+            action_row,
+            text="Mở thư mục",
+            width=120,
+            height=44,
+            fg_color=("gray65", "gray30"),
+            hover_color=("gray55", "gray40"),
+            command=lambda: self._last_merge_output
+            and open_folder_and_select(self._last_merge_output),
+            state="disabled",
+        )
+        self.btn_merge_open.grid(row=0, column=1)
+
+    # ------------------------------------------------------------- Cut Actions
+    def _choose_cut_input(self) -> None:
+        path = filedialog.askopenfilename(
+            title="Chọn file MP3 cần cắt",
+            filetypes=[("Audio MP3", "*.mp3"), ("Tất cả file", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            info = get_audio_info(path)
+        except AudioEngineError as exc:
+            messagebox.showerror("Lỗi đọc file", str(exc))
+            return
+
+        self.cut_info = info
+        self.cut_input_var.set(path)
+        self.cut_info_var.set(
+            f"Thời lượng: {format_time(info.duration)}  •  "
+            f"Bitrate: {info.bitrate_kbps or '?'} kbps  •  "
+            f"Sample rate: {info.sample_rate_hz or '?'} Hz  •  "
+            f"{info.channels_label}  •  {info.size_label}"
+        )
+
+        self.start_var.set(format_time(0.0))
+        self.end_var.set(format_time(info.duration))
+        self.play_total_var.set(format_time(info.duration))
+        self.play_time_var.set(format_time(0.0))
+        self.play_slider.configure(from_=0, to=max(0.1, info.duration))
+        self.play_slider.set(0)
+        self._update_cut_duration_label()
+
+        # Suggest output path
+        src = Path(path)
+        self.cut_output_var.set(str(src.with_name(f"{src.stem}_cut.mp3")))
+
+        # Load preview player
+        try:
+            self.player.load(path)
+            self.btn_play.configure(state="normal", text="▶  Phát")
+            self.btn_stop.configure(state="normal")
+            self.btn_mark_start.configure(state="normal")
+            self.btn_mark_end.configure(state="normal")
+        except AudioEngineError:
+            self.btn_play.configure(state="disabled")
+            self.btn_stop.configure(state="disabled")
+            self.btn_mark_start.configure(state="disabled")
+            self.btn_mark_end.configure(state="disabled")
+
+        self._set_status(f"Đã tải: {info.filename}")
+
+    def _choose_cut_output(self) -> None:
+        initial = self.cut_output_var.get()
+        initial_dir = os.path.dirname(initial) if initial else ""
+        initial_file = os.path.basename(initial) if initial else "output_cut.mp3"
+        path = filedialog.asksaveasfilename(
+            title="Lưu file MP3 đã cắt",
+            defaultextension=".mp3",
+            initialdir=initial_dir,
+            initialfile=initial_file,
+            filetypes=[("Audio MP3", "*.mp3")],
+        )
+        if path:
+            self.cut_output_var.set(path)
+
+    def _set_slider_dragging(self, dragging: bool) -> None:
+        self._slider_dragging = dragging
+
+    def _on_play_slider_move(self, value: float) -> None:
+        if self._slider_dragging:
+            self.play_time_var.set(format_time(float(value)))
+
+    def _on_play_slider_release(self, _event: object) -> None:
+        self._slider_dragging = False
+        if not self.cut_info:
+            return
+        pos_sec = float(self.play_slider.get())
+        self.play_time_var.set(format_time(pos_sec))
+        try:
+            self.player.seek(int(pos_sec * 1000))
+        except AudioEngineError:
+            pass
+
+    def _toggle_play(self) -> None:
+        if not self.player.is_loaded:
+            return
+        try:
+            if self.player.is_playing:
+                self.player.pause()
+                self.btn_play.configure(text="▶  Tiếp tục")
+                self._cancel_poll()
+            else:
+                pos_ms = int(float(self.play_slider.get()) * 1000)
+                if self.player.is_paused:
+                    self.player.play()
+                else:
+                    self.player.play(start_ms=pos_ms)
+                self.btn_play.configure(text="⏸  Tạm dừng")
+                self._poll_player()
+        except AudioEngineError as exc:
+            messagebox.showerror("Lỗi phát âm thanh", str(exc))
+
+    def _stop_play(self) -> None:
+        self._cancel_poll()
+        self.player.stop()
+        self.play_slider.set(0)
+        self.play_time_var.set(format_time(0.0))
+        self.btn_play.configure(text="▶  Phát")
+
+    def _poll_player(self) -> None:
+        self._cancel_poll()
+        if not self.player.is_loaded or not self.player.is_playing:
+            return
+        mode = self.player.get_mode()
+        pos_sec = self.player.get_position_ms() / 1000.0
+        if not self._slider_dragging and self.cut_info:
+            clamped = min(pos_sec, self.cut_info.duration)
+            self.play_slider.set(clamped)
+            self.play_time_var.set(format_time(clamped))
+        if mode == "stopped":
+            self.player.is_playing = False
+            self.player.is_paused = False
+            self.btn_play.configure(text="▶  Phát")
+            return
+        self._poll_job = self.after(120, self._poll_player)
+
+    def _cancel_poll(self) -> None:
+        if self._poll_job is not None:
+            try:
+                self.after_cancel(self._poll_job)
+            except Exception:
+                pass
+            self._poll_job = None
+
+    def _mark_current_as_start(self) -> None:
+        sec = float(self.play_slider.get())
+        self.start_var.set(format_time(sec))
+        self._update_cut_duration_label()
+
+    def _mark_current_as_end(self) -> None:
+        sec = float(self.play_slider.get())
+        self.end_var.set(format_time(sec))
+        self._update_cut_duration_label()
+
+    def _sync_range_from_entries(self) -> None:
+        self._update_cut_duration_label()
+
+    def _update_cut_duration_label(self) -> None:
+        try:
+            start = parse_time(self.start_var.get())
+            end = parse_time(self.end_var.get())
+            if end > start:
+                self.cut_duration_var.set(f"Độ dài đoạn cắt: {format_time(end - start)}")
+            else:
+                self.cut_duration_var.set("Độ dài đoạn cắt: mốc kết thúc phải lớn hơn mốc bắt đầu")
+        except ValueError:
+            self.cut_duration_var.set("Độ dài đoạn cắt: định dạng thời gian chưa hợp lệ")
+
+    def _start_cut(self) -> None:
+        if self.is_busy:
+            return
+        if not self.cut_info:
+            messagebox.showwarning("Thiếu file", "Vui lòng chọn file MP3 cần cắt.")
+            return
+
+        output_path = self.cut_output_var.get().strip()
+        if not output_path:
+            messagebox.showwarning("Thiếu nơi lưu", "Vui lòng chọn đường dẫn lưu file đầu ra.")
+            return
+
+        try:
+            start_sec = parse_time(self.start_var.get())
+            end_sec = parse_time(self.end_var.get())
+            fade_in = float(self.fade_in_var.get().strip() or "0")
+            fade_out = float(self.fade_out_var.get().strip() or "0")
+            if fade_in < 0 or fade_out < 0:
+                raise ValueError("Thời gian fade không được âm.")
+        except ValueError as exc:
+            messagebox.showerror("Thông số không hợp lệ", str(exc))
+            return
+
+        if end_sec > self.cut_info.duration + 0.5:
+            messagebox.showerror(
+                "Mốc thời gian vượt quá độ dài",
+                f"Mốc kết thúc ({format_time(end_sec)}) lớn hơn thời lượng file "
+                f"({format_time(self.cut_info.duration)}).",
+            )
+            return
+        end_sec = min(end_sec, self.cut_info.duration)
+
+        if end_sec <= start_sec:
+            messagebox.showerror("Thông số không hợp lệ", "Mốc kết thúc phải lớn hơn mốc bắt đầu.")
+            return
+
+        self._stop_play()
+        self._set_busy(True, "Đang cắt file MP3...")
+
+        input_path = self.cut_info.path
+        reencode = self.cut_reencode_var.get()
+        bitrate = self.cut_bitrate_var.get()
+
+        def worker() -> None:
+            try:
+                result = cut_mp3(
+                    input_path=input_path,
+                    output_path=output_path,
+                    start_sec=start_sec,
+                    end_sec=end_sec,
+                    reencode=reencode,
+                    bitrate=bitrate,
+                    fade_in_sec=fade_in,
+                    fade_out_sec=fade_out,
+                    progress_cb=lambda msg: self.after(0, lambda m=msg: self._set_status(m)),
+                )
+                self.after(0, lambda: self._on_cut_done(result))
+            except Exception as exc:
+                self.after(0, lambda e=exc: self._on_task_error("Lỗi khi cắt file", str(e)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_cut_done(self, output_path: str) -> None:
+        self._set_busy(False, f"Đã cắt thành công: {os.path.basename(output_path)}")
+        self._last_cut_output = output_path
+        self.btn_cut_open.configure(state="normal")
+        messagebox.showinfo(
+            "Hoàn tất",
+            f"Đã cắt và lưu file thành công!\n\n{output_path}",
+        )
+
+    # ----------------------------------------------------------- Merge Actions
+    def _add_merge_files(self) -> None:
+        paths = filedialog.askopenfilenames(
+            title="Chọn các file MP3 cần ghép",
+            filetypes=[("Audio MP3", "*.mp3"), ("Tất cả file", "*.*")],
+        )
+        if not paths:
+            return
+
+        errors: list[str] = []
+        for path in paths:
+            try:
+                info = get_audio_info(path)
+                self.merge_items.append(info)
+            except AudioEngineError as exc:
+                errors.append(str(exc))
+
+        self._refresh_merge_list()
+        if not self.merge_output_var.get() and self.merge_items:
+            first_dir = os.path.dirname(self.merge_items[0].path)
+            self.merge_output_var.set(os.path.join(first_dir, "merged_output.mp3"))
+
+        self._set_status(f"Đã thêm {len(paths) - len(errors)} file vào danh sách ghép.")
+        if errors:
+            messagebox.showwarning("Một số file không đọc được", "\n".join(errors))
+
+    def _refresh_merge_list(self, select_indices: Optional[list[int]] = None) -> None:
+        self.merge_listbox.delete(0, tk.END)
+        total_sec = 0.0
+        for idx, info in enumerate(self.merge_items, start=1):
+            total_sec += info.duration
+            name = info.filename
+            if len(name) > 42:
+                name = name[:39] + "..."
+            line = (
+                f"{idx:02d}. {name:<42s} | "
+                f"{format_time(info.duration, include_ms=False):>8s} | "
+                f"{str(info.bitrate_kbps or '?'):>3s} kbps | "
+                f"{info.size_label:>8s}"
+            )
+            self.merge_listbox.insert(tk.END, line)
+
+        if select_indices:
+            for i in select_indices:
+                if 0 <= i < len(self.merge_items):
+                    self.merge_listbox.selection_set(i)
+
+        self.merge_summary_var.set(
+            f"{len(self.merge_items)} file  •  Tổng: {format_time(total_sec, include_ms=False)}"
+        )
+
+    def _move_merge_item(self, direction: int) -> None:
+        sel = list(self.merge_listbox.curselection())
+        if not sel:
+            return
+        if direction < 0 and sel[0] == 0:
+            return
+        if direction > 0 and sel[-1] == len(self.merge_items) - 1:
+            return
+
+        new_sel: list[int] = []
+        indices = sel if direction < 0 else list(reversed(sel))
+        for i in indices:
+            j = i + direction
+            self.merge_items[i], self.merge_items[j] = self.merge_items[j], self.merge_items[i]
+            new_sel.append(j)
+        self._refresh_merge_list(select_indices=sorted(new_sel))
+
+    def _remove_selected_merge_files(self) -> None:
+        sel = list(self.merge_listbox.curselection())
+        if not sel:
+            return
+        for i in reversed(sel):
+            del self.merge_items[i]
+        self._refresh_merge_list()
+        self._set_status("Đã xóa file khỏi danh sách ghép.")
+
+    def _clear_merge_files(self) -> None:
+        if not self.merge_items:
+            return
+        self.merge_items.clear()
+        self._refresh_merge_list()
+        self._set_status("Đã xóa toàn bộ danh sách ghép.")
+
+    def _choose_merge_output(self) -> None:
+        initial = self.merge_output_var.get()
+        initial_dir = os.path.dirname(initial) if initial else ""
+        initial_file = os.path.basename(initial) if initial else "merged_output.mp3"
+        path = filedialog.asksaveasfilename(
+            title="Lưu file MP3 đã ghép",
+            defaultextension=".mp3",
+            initialdir=initial_dir,
+            initialfile=initial_file,
+            filetypes=[("Audio MP3", "*.mp3")],
+        )
+        if path:
+            self.merge_output_var.set(path)
+
+    def _start_merge(self) -> None:
+        if self.is_busy:
+            return
+        if len(self.merge_items) < 2:
+            messagebox.showwarning("Chưa đủ file", "Vui lòng thêm ít nhất 2 file MP3 để ghép.")
+            return
+
+        output_path = self.merge_output_var.get().strip()
+        if not output_path:
+            messagebox.showwarning("Thiếu nơi lưu", "Vui lòng chọn đường dẫn lưu file đầu ra.")
+            return
+
+        try:
+            silence_gap = float(self.silence_gap_var.get().strip() or "0")
+            if silence_gap < 0:
+                raise ValueError("Khoảng nghỉ không được âm.")
+        except ValueError as exc:
+            messagebox.showerror("Thông số không hợp lệ", str(exc))
+            return
+
+        self._set_busy(True, f"Đang ghép {len(self.merge_items)} file MP3...")
+
+        input_paths = [item.path for item in self.merge_items]
+        reencode = self.merge_reencode_var.get()
+        bitrate = self.merge_bitrate_var.get()
+        normalize = self.merge_normalize_var.get()
+
+        def worker() -> None:
+            try:
+                result = merge_mp3(
+                    input_paths=input_paths,
+                    output_path=output_path,
+                    reencode=reencode,
+                    bitrate=bitrate,
+                    silence_gap_sec=silence_gap,
+                    normalize=normalize,
+                    progress_cb=lambda msg: self.after(0, lambda m=msg: self._set_status(m)),
+                )
+                self.after(0, lambda: self._on_merge_done(result))
+            except Exception as exc:
+                self.after(0, lambda e=exc: self._on_task_error("Lỗi khi ghép file", str(e)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_merge_done(self, output_path: str) -> None:
+        self._set_busy(False, f"Đã ghép thành công: {os.path.basename(output_path)}")
+        self._last_merge_output = output_path
+        self.btn_merge_open.configure(state="normal")
+        messagebox.showinfo(
+            "Hoàn tất",
+            f"Đã ghép và lưu file thành công!\n\n{output_path}",
+        )
+
+    # ----------------------------------------------------------------- Helpers
+    def _set_status(self, message: str) -> None:
+        self.status_var.set(message)
+
+    def _set_busy(self, busy: bool, message: str) -> None:
+        self.is_busy = busy
+        state = "disabled" if busy else "normal"
+        self.btn_cut.configure(state=state)
+        self.btn_merge.configure(state=state)
+        self._set_status(message)
+        if busy:
+            self.progress.grid()
+            self.progress.start()
+        else:
+            self.progress.stop()
+            self.progress.grid_remove()
+
+    def _on_task_error(self, title: str, message: str) -> None:
+        self._set_busy(False, "Đã xảy ra lỗi.")
+        messagebox.showerror(title, message)
+
+    def _on_close(self) -> None:
+        self._cancel_poll()
+        self.player.close()
+        self.destroy()
