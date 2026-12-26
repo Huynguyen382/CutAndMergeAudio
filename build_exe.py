@@ -39,6 +39,8 @@ def main() -> None:
             f"{ffmpeg_named};.",
             "--collect-data",
             "customtkinter",
+            "--collect-data",
+            "tkinterdnd2",
             str(main_script),
         ]
 

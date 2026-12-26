@@ -13,6 +13,15 @@ from typing import Optional
 
 import customtkinter as ctk
 
+try:
+    from tkinterdnd2 import DND_FILES, TkinterDnD
+
+    _HAS_DND = True
+except Exception:
+    DND_FILES = "DND_Files"
+    TkinterDnD = None
+    _HAS_DND = False
+
 from audio_engine import (
     AudioEngineError,
     AudioInfo,
@@ -43,9 +52,23 @@ def open_folder_and_select(file_path: str) -> None:
         subprocess.Popen(["xdg-open", os.path.dirname(abs_path)])
 
 
-class CutMergeApp(ctk.CTk):
+_BaseApp = (
+    type("_CTkDnD", (ctk.CTk, TkinterDnD.DnDWrapper), {})
+    if _HAS_DND and TkinterDnD is not None
+    else ctk.CTk
+)
+
+
+class CutMergeApp(_BaseApp):
     def __init__(self) -> None:
         super().__init__()
+        self._dnd_enabled = False
+        if _HAS_DND and TkinterDnD is not None:
+            try:
+                self.TkdndVersion = TkinterDnD._require(self)
+                self._dnd_enabled = True
+            except Exception:
+                self._dnd_enabled = False
 
         ctk.set_appearance_mode("System")
         ctk.set_default_color_theme("blue")
@@ -65,6 +88,7 @@ class CutMergeApp(ctk.CTk):
         self._last_merge_output: Optional[str] = None
 
         self._build_layout()
+        self._setup_drag_and_drop()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
     # ------------------------------------------------------------------ Layout
@@ -164,7 +188,9 @@ class CutMergeApp(ctk.CTk):
             command=self._choose_cut_input,
         ).grid(row=0, column=2, padx=(6, 14), pady=(12, 6))
 
-        self.cut_info_var = tk.StringVar(value="Chưa chọn file MP3.")
+        self.cut_info_var = tk.StringVar(
+            value="Chưa chọn file MP3. Bạn có thể bấm 'Chọn file...' hoặc kéo thả file MP3 vào đây."
+        )
         ctk.CTkLabel(
             input_card,
             textvariable=self.cut_info_var,
@@ -441,6 +467,13 @@ class CutMergeApp(ctk.CTk):
         scrollbar.grid(row=0, column=1, sticky="ns", padx=(4, 10), pady=10)
         self.merge_listbox.configure(yscrollcommand=scrollbar.set)
 
+        ctk.CTkLabel(
+            list_card,
+            text="💡 Mẹo: Kéo thả một hoặc nhiều file MP3 trực tiếp vào đây để thêm vào danh sách.",
+            font=ctk.CTkFont(size=11),
+            text_color=("gray40", "gray65"),
+        ).grid(row=1, column=0, columnspan=2, sticky="w", padx=12, pady=(0, 8))
+
         # Options card
         opt_card = ctk.CTkFrame(tab, corner_radius=10)
         opt_card.grid(row=2, column=0, sticky="ew", padx=8, pady=6)
@@ -516,6 +549,52 @@ class CutMergeApp(ctk.CTk):
         )
         self.btn_merge_open.grid(row=0, column=1)
 
+    # ------------------------------------------------------------ Drag & Drop
+    def _setup_drag_and_drop(self) -> None:
+        if not self._dnd_enabled:
+            return
+        targets = [self, self.tab_cut, self.tab_merge, self.merge_listbox]
+        for widget in targets:
+            try:
+                widget.drop_target_register(DND_FILES)
+                widget.dnd_bind("<<Drop>>", self._on_drop_files)
+            except Exception:
+                pass
+
+    def _on_drop_files(self, event: object) -> str:
+        raw_data = getattr(event, "data", "")
+        if not raw_data:
+            return "copy"
+
+        try:
+            dropped_paths = [p for p in self.tk.splitlist(raw_data) if os.path.isfile(p)]
+        except Exception:
+            dropped_paths = [p for p in [str(raw_data).strip("{}")] if os.path.isfile(p)]
+
+        if not dropped_paths:
+            self._set_status("Không tìm thấy file hợp lệ được kéo thả.")
+            return "copy"
+
+        mp3_paths = [p for p in dropped_paths if p.lower().endswith(".mp3")]
+        if not mp3_paths:
+            messagebox.showwarning(
+                "Định dạng không hỗ trợ",
+                "Vui lòng kéo thả file có định dạng .mp3.",
+            )
+            return "copy"
+
+        active_tab = self.tabview.get()
+        if "Ghép" in active_tab:
+            self._add_merge_file_paths(mp3_paths)
+        else:
+            self._load_cut_file(mp3_paths[0])
+            if len(mp3_paths) > 1:
+                self._set_status(
+                    f"Đã tải: {os.path.basename(mp3_paths[0])} "
+                    f"(chế độ Cắt chỉ nhận 1 file; chuyển sang tab Ghép để thêm nhiều file)."
+                )
+        return "copy"
+
     # ------------------------------------------------------------- Cut Actions
     def _choose_cut_input(self) -> None:
         path = filedialog.askopenfilename(
@@ -524,6 +603,9 @@ class CutMergeApp(ctk.CTk):
         )
         if not path:
             return
+        self._load_cut_file(path)
+
+    def _load_cut_file(self, path: str) -> None:
         try:
             info = get_audio_info(path)
         except AudioEngineError as exc:
@@ -752,12 +834,16 @@ class CutMergeApp(ctk.CTk):
         )
         if not paths:
             return
+        self._add_merge_file_paths(list(paths))
 
+    def _add_merge_file_paths(self, paths: list[str]) -> None:
         errors: list[str] = []
+        added = 0
         for path in paths:
             try:
                 info = get_audio_info(path)
                 self.merge_items.append(info)
+                added += 1
             except AudioEngineError as exc:
                 errors.append(str(exc))
 
@@ -766,7 +852,7 @@ class CutMergeApp(ctk.CTk):
             first_dir = os.path.dirname(self.merge_items[0].path)
             self.merge_output_var.set(os.path.join(first_dir, "merged_output.mp3"))
 
-        self._set_status(f"Đã thêm {len(paths) - len(errors)} file vào danh sách ghép.")
+        self._set_status(f"Đã thêm {added} file vào danh sách ghép.")
         if errors:
             messagebox.showwarning("Một số file không đọc được", "\n".join(errors))
 

@@ -4,6 +4,8 @@ Phần mềm cắt và ghép nối tiếp file MP3 bằng Python với giao di�
 
 ## Tính năng
 
+- **Kéo thả file (Drag & Drop)**:
+  - Hỗ trợ kéo thả trực tiếp file MP3 từ Windows Explorer vào cả tab **Cắt** (tải 1 file) và tab **Ghép** (thêm một hoặc nhiều file cùng lúc).
 - **Cắt file MP3 (`✂️ Cắt file MP3`)**:
   - Hiển thị đầy đủ thông tin file (thời lượng, bitrate, sample rate, kênh âm thanh, dung lượng).
   - Nghe thử trực tiếp ngay trong ứng dụng (Phát / Tạm dừng / Dừng / Tua) và lấy nhanh mốc **Bắt đầu** / **Kết thúc**.
