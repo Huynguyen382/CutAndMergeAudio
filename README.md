@@ -17,6 +17,11 @@ Phần mềm cắt và ghép nối tiếp file MP3 bằng Python với giao di�
   - Hiển thị tổng số file và tổng thời lượng.
   - Hỗ trợ ghép **Tương thích cao (Re-encode)** cho cả các file khác bitrate/sample rate/mono-stereo, hoặc **Nhanh (Stream copy)**.
   - Tùy chỉnh khoảng nghỉ im lặng giữa các file và chuẩn hóa âm lượng (`loudnorm`).
+- **Tách & Chèn (`🧩 Tách & Chèn`)**:
+  - Nghe thử file MP3 gốc, chọn mốc thời gian và nhấn **Tách** để chia đôi (hỗ trợ tách nhiều lần tại nhiều mốc).
+  - Chèn thêm file MP3 khác vào giữa vị trí tách, hoặc chèn **thời gian chờ (im lặng)** theo số giây tùy chỉnh.
+  - Hỗ trợ kéo thả file MP3 trực tiếp, sắp xếp lại thứ tự các đoạn (**Lên / Xuống**), xóa đoạn hoặc khôi phục về file gốc.
+  - Xuất ra một file MP3 hoàn chỉnh (hỗ trợ chuẩn hóa âm lượng và chọn bitrate).
 - **Đóng gói file `.exe`**: chạy trực tiếp trên Windows không cần cài Python hay ffmpeg riêng.
 
 ## Cài đặt & chạy từ mã nguồn

@@ -413,6 +413,108 @@ def merge_mp3(
     return output_path
 
 
+@dataclass
+class TimelineSegment:
+    """Represents one segment in a split/insert timeline."""
+
+    kind: str  # "audio_range" | "file" | "silence"
+    duration: float
+    path: Optional[str] = None
+    start_sec: float = 0.0
+    end_sec: float = 0.0
+    label: str = ""
+
+
+def build_timeline_mp3(
+    segments: list[TimelineSegment],
+    output_path: str,
+    bitrate: str = "192k",
+    normalize: bool = False,
+    progress_cb: Optional[Callable[[str], None]] = None,
+) -> str:
+    """Render an ordered list of audio ranges, external MP3 files, and silence gaps."""
+    if not segments:
+        raise AudioEngineError("Danh sách đoạn âm thanh đang trống.")
+
+    out_abs = os.path.abspath(output_path)
+    for seg in segments:
+        if seg.duration <= 0:
+            raise AudioEngineError(f"Độ dài đoạn âm thanh không hợp lệ: {seg.label or seg.kind}")
+        if seg.kind in ("audio_range", "file"):
+            if not seg.path or not os.path.isfile(seg.path):
+                raise AudioEngineError(f"Không tìm thấy file: {seg.path}")
+            if os.path.abspath(seg.path) == out_abs:
+                raise AudioEngineError("File đầu ra không được trùng với bất kỳ file đầu vào nào.")
+        elif seg.kind != "silence":
+            raise AudioEngineError(f"Loại đoạn không hỗ trợ: {seg.kind}")
+
+    ffmpeg = get_ffmpeg_path()
+    _ensure_parent_dir(output_path)
+
+    if progress_cb:
+        progress_cb(f"Đang xuất timeline ({len(segments)} đoạn)...")
+
+    cmd = [ffmpeg, "-y", "-hide_banner"]
+    filter_parts: list[str] = []
+    concat_inputs: list[str] = []
+    in_idx = 0
+
+    for k, seg in enumerate(segments):
+        if seg.kind == "audio_range":
+            seg_dur = max(0.001, seg.end_sec - seg.start_sec)
+            cmd += [
+                "-ss",
+                f"{seg.start_sec:.3f}",
+                "-t",
+                f"{seg_dur:.3f}",
+                "-i",
+                seg.path or "",
+            ]
+            filter_parts.append(
+                f"[{in_idx}:a]aformat=sample_rates=44100:channel_layouts=stereo[s{k}]"
+            )
+            in_idx += 1
+        elif seg.kind == "file":
+            cmd += ["-i", seg.path or ""]
+            filter_parts.append(
+                f"[{in_idx}:a]aformat=sample_rates=44100:channel_layouts=stereo[s{k}]"
+            )
+            in_idx += 1
+        else:  # silence
+            filter_parts.append(
+                f"anullsrc=r=44100:cl=stereo:d={seg.duration:.3f}[s{k}]"
+            )
+        concat_inputs.append(f"[s{k}]")
+
+    concat_expr = "".join(concat_inputs) + f"concat=n={len(concat_inputs)}:v=0:a=1"
+    if normalize:
+        filter_parts.append(f"{concat_expr}[cat]")
+        filter_parts.append("[cat]loudnorm=I=-16:TP=-1.5:LRA=11[outa]")
+    else:
+        filter_parts.append(f"{concat_expr}[outa]")
+
+    cmd += [
+        "-filter_complex",
+        ";".join(filter_parts),
+        "-map",
+        "[outa]",
+        "-c:a",
+        "libmp3lame",
+        "-b:a",
+        bitrate,
+        output_path,
+    ]
+    _run_ffmpeg(cmd)
+
+    if not os.path.isfile(output_path) or os.path.getsize(output_path) == 0:
+        raise AudioEngineError("File đầu ra không được tạo hoặc rỗng.")
+
+    if progress_cb:
+        progress_cb("Hoàn tất xuất file MP3!")
+
+    return output_path
+
+
 class AudioPlayer:
     """Simple Windows MCI MP3 preview player (no extra dependencies)."""
 
