@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -38,6 +39,46 @@ from audio_engine import (
 APP_TITLE = "Cut & Merge MP3"
 APP_SUBTITLE = "Công cụ cắt & ghép nối tiếp file MP3 đơn giản, nhanh chóng"
 BITRATE_OPTIONS = ["128k", "192k", "256k", "320k"]
+
+
+def _settings_file_path() -> Path:
+    """Return the per-user settings JSON path."""
+    if sys.platform == "win32":
+        base = os.environ.get("APPDATA") or str(Path.home())
+    else:
+        base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(base) / "CutAndMergeMP3" / "settings.json"
+
+
+def load_settings() -> dict[str, str]:
+    """Load persisted user settings safely."""
+    defaults = {"default_input_dir": "", "default_output_dir": ""}
+    path = _settings_file_path()
+    if not path.is_file():
+        return defaults
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            for key in defaults:
+                val = data.get(key)
+                if isinstance(val, str):
+                    defaults[key] = val.strip()
+    except Exception:
+        pass
+    return defaults
+
+
+def save_settings(settings: dict[str, str]) -> None:
+    """Persist user settings to disk."""
+    path = _settings_file_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "default_input_dir": str(settings.get("default_input_dir", "")).strip(),
+        "default_output_dir": str(settings.get("default_output_dir", "")).strip(),
+    }
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
 
 
 def _asset_path(rel_path: str) -> str:
@@ -89,6 +130,7 @@ class CutMergeApp(_BaseApp):
         self._apply_app_icon()
 
         # State
+        self.settings: dict[str, str] = load_settings()
         self.player = AudioPlayer()
         self.insert_player = AudioPlayer(alias="mp3insert")
         self.cut_info: Optional[AudioInfo] = None
@@ -152,6 +194,16 @@ class CutMergeApp(_BaseApp):
 
         theme_frame = ctk.CTkFrame(header, fg_color="transparent")
         theme_frame.grid(row=0, column=1, sticky="e")
+
+        ctk.CTkButton(
+            theme_frame,
+            text="⚙  Cài đặt",
+            width=105,
+            fg_color=("gray65", "gray30"),
+            hover_color=("gray55", "gray40"),
+            command=self._open_settings_dialog,
+        ).pack(side="left", padx=(0, 12))
+
         ctk.CTkLabel(theme_frame, text="Giao diện:", font=ctk.CTkFont(size=12)).pack(
             side="left", padx=(0, 8)
         )
@@ -935,12 +987,187 @@ class CutMergeApp(_BaseApp):
                 )
         return "copy"
 
+    # --------------------------------------------------------------- Settings
+    def _get_initial_input_dir(self) -> Optional[str]:
+        folder = self.settings.get("default_input_dir", "").strip()
+        if folder and os.path.isdir(folder):
+            return folder
+        return None
+
+    def _get_initial_output_dir(self, fallback_path: str = "") -> Optional[str]:
+        folder = self.settings.get("default_output_dir", "").strip()
+        if folder and os.path.isdir(folder):
+            return folder
+        if fallback_path:
+            parent = os.path.dirname(fallback_path)
+            if parent and os.path.isdir(parent):
+                return parent
+        return None
+
+    def _suggest_output_path(self, source_path: str, filename: str) -> str:
+        folder = self.settings.get("default_output_dir", "").strip()
+        if folder and os.path.isdir(folder):
+            return os.path.join(folder, filename)
+        return os.path.join(os.path.dirname(source_path), filename)
+
+    def _open_settings_dialog(self) -> None:
+        dialog = ctk.CTkToplevel(self)
+        dialog.title("Cài đặt đường dẫn mặc định")
+        dialog.geometry("580x295")
+        dialog.resizable(False, False)
+        dialog.transient(self)
+        dialog.grab_set()
+
+        dialog.grid_columnconfigure(1, weight=1)
+
+        ctk.CTkLabel(
+            dialog,
+            text="Đường dẫn thư mục mặc định",
+            font=ctk.CTkFont(size=16, weight="bold"),
+        ).grid(row=0, column=0, columnspan=4, padx=20, pady=(16, 4), sticky="w")
+
+        ctk.CTkLabel(
+            dialog,
+            text="Hai thư mục này có thể giống hoặc khác nhau. Để trống nếu muốn dùng thư mục mặc định của hệ thống.",
+            font=ctk.CTkFont(size=11),
+            text_color=("gray40", "gray70"),
+        ).grid(row=1, column=0, columnspan=4, padx=20, pady=(0, 14), sticky="w")
+
+        in_var = tk.StringVar(value=self.settings.get("default_input_dir", ""))
+        out_var = tk.StringVar(value=self.settings.get("default_output_dir", ""))
+
+        def pick_folder(target_var: tk.StringVar, title: str) -> None:
+            current = target_var.get().strip()
+            init_dir = current if current and os.path.isdir(current) else None
+            kwargs = {"title": title}
+            if init_dir:
+                kwargs["initialdir"] = init_dir
+            chosen = filedialog.askdirectory(parent=dialog, **kwargs)
+            if chosen:
+                target_var.set(os.path.normpath(chosen))
+
+        # Input folder row
+        ctk.CTkLabel(dialog, text="Nơi thêm file:").grid(
+            row=2, column=0, padx=(20, 8), pady=8, sticky="w"
+        )
+        ctk.CTkEntry(
+            dialog,
+            textvariable=in_var,
+            placeholder_text="Chưa đặt thư mục mặc định khi mở/thêm file...",
+        ).grid(row=2, column=1, padx=4, pady=8, sticky="ew")
+        ctk.CTkButton(
+            dialog,
+            text="Chọn...",
+            width=76,
+            command=lambda: pick_folder(in_var, "Chọn thư mục mặc định khi thêm file"),
+        ).grid(row=2, column=2, padx=4, pady=8)
+        ctk.CTkButton(
+            dialog,
+            text="Xóa",
+            width=52,
+            fg_color=("gray65", "gray30"),
+            hover_color=("gray55", "gray40"),
+            command=lambda: in_var.set(""),
+        ).grid(row=2, column=3, padx=(2, 20), pady=8)
+
+        # Output folder row
+        ctk.CTkLabel(dialog, text="Nơi lưu file:").grid(
+            row=3, column=0, padx=(20, 8), pady=8, sticky="w"
+        )
+        ctk.CTkEntry(
+            dialog,
+            textvariable=out_var,
+            placeholder_text="Chưa đặt thư mục mặc định khi lưu file...",
+        ).grid(row=3, column=1, padx=4, pady=8, sticky="ew")
+        ctk.CTkButton(
+            dialog,
+            text="Chọn...",
+            width=76,
+            command=lambda: pick_folder(out_var, "Chọn thư mục mặc định khi lưu file"),
+        ).grid(row=3, column=2, padx=4, pady=8)
+        ctk.CTkButton(
+            dialog,
+            text="Xóa",
+            width=52,
+            fg_color=("gray65", "gray30"),
+            hover_color=("gray55", "gray40"),
+            command=lambda: out_var.set(""),
+        ).grid(row=3, column=3, padx=(2, 20), pady=8)
+
+        # Shortcut: sync output folder with input folder
+        ctk.CTkButton(
+            dialog,
+            text="⇄  Dùng chung nơi lưu với nơi thêm file",
+            height=28,
+            fg_color="transparent",
+            border_width=1,
+            text_color=("gray20", "gray85"),
+            command=lambda: out_var.set(in_var.get().strip()),
+        ).grid(row=4, column=1, columnspan=3, padx=(4, 20), pady=(2, 12), sticky="w")
+
+        # Bottom buttons
+        btn_row = ctk.CTkFrame(dialog, fg_color="transparent")
+        btn_row.grid(row=5, column=0, columnspan=4, padx=20, pady=(4, 16), sticky="e")
+
+        def save_and_close() -> None:
+            new_in = in_var.get().strip()
+            new_out = out_var.get().strip()
+            if new_in and not os.path.isdir(new_in):
+                messagebox.showerror(
+                    "Đường dẫn không hợp lệ",
+                    f"Thư mục thêm file không tồn tại:\n{new_in}",
+                    parent=dialog,
+                )
+                return
+            if new_out and not os.path.isdir(new_out):
+                messagebox.showerror(
+                    "Đường dẫn không hợp lệ",
+                    f"Thư mục lưu file không tồn tại:\n{new_out}",
+                    parent=dialog,
+                )
+                return
+            self.settings = {
+                "default_input_dir": new_in,
+                "default_output_dir": new_out,
+            }
+            try:
+                save_settings(self.settings)
+            except Exception as exc:
+                messagebox.showerror(
+                    "Lỗi lưu cài đặt",
+                    f"Không thể lưu cài đặt:\n{exc}",
+                    parent=dialog,
+                )
+                return
+            self._set_status("Đã lưu đường dẫn thư mục mặc định.")
+            dialog.destroy()
+
+        ctk.CTkButton(
+            btn_row,
+            text="Hủy",
+            width=90,
+            fg_color=("gray65", "gray30"),
+            hover_color=("gray55", "gray40"),
+            command=dialog.destroy,
+        ).pack(side="left", padx=(0, 8))
+        ctk.CTkButton(
+            btn_row,
+            text="Lưu cài đặt",
+            width=120,
+            font=ctk.CTkFont(weight="bold"),
+            command=save_and_close,
+        ).pack(side="left")
+
     # ------------------------------------------------------------- Cut Actions
     def _choose_cut_input(self) -> None:
-        path = filedialog.askopenfilename(
-            title="Chọn file MP3 cần cắt",
-            filetypes=[("Audio MP3", "*.mp3"), ("Tất cả file", "*.*")],
-        )
+        kwargs: dict = {
+            "title": "Chọn file MP3 cần cắt",
+            "filetypes": [("Audio MP3", "*.mp3"), ("Tất cả file", "*.*")],
+        }
+        init_dir = self._get_initial_input_dir()
+        if init_dir:
+            kwargs["initialdir"] = init_dir
+        path = filedialog.askopenfilename(**kwargs)
         if not path:
             return
         self._load_cut_file(path)
@@ -971,7 +1198,7 @@ class CutMergeApp(_BaseApp):
 
         # Suggest output path
         src = Path(path)
-        self.cut_output_var.set(str(src.with_name(f"{src.stem}_cut.mp3")))
+        self.cut_output_var.set(self._suggest_output_path(path, f"{src.stem}_cut.mp3"))
 
         # Load preview player
         try:
@@ -990,15 +1217,17 @@ class CutMergeApp(_BaseApp):
 
     def _choose_cut_output(self) -> None:
         initial = self.cut_output_var.get()
-        initial_dir = os.path.dirname(initial) if initial else ""
+        initial_dir = self._get_initial_output_dir(initial)
         initial_file = os.path.basename(initial) if initial else "output_cut.mp3"
-        path = filedialog.asksaveasfilename(
-            title="Lưu file MP3 đã cắt",
-            defaultextension=".mp3",
-            initialdir=initial_dir,
-            initialfile=initial_file,
-            filetypes=[("Audio MP3", "*.mp3")],
-        )
+        kwargs: dict = {
+            "title": "Lưu file MP3 đã cắt",
+            "defaultextension": ".mp3",
+            "initialfile": initial_file,
+            "filetypes": [("Audio MP3", "*.mp3")],
+        }
+        if initial_dir:
+            kwargs["initialdir"] = initial_dir
+        path = filedialog.asksaveasfilename(**kwargs)
         if path:
             self.cut_output_var.set(path)
 
@@ -1168,10 +1397,14 @@ class CutMergeApp(_BaseApp):
 
     # ----------------------------------------------------------- Merge Actions
     def _add_merge_files(self) -> None:
-        paths = filedialog.askopenfilenames(
-            title="Chọn các file MP3 cần ghép",
-            filetypes=[("Audio MP3", "*.mp3"), ("Tất cả file", "*.*")],
-        )
+        kwargs: dict = {
+            "title": "Chọn các file MP3 cần ghép",
+            "filetypes": [("Audio MP3", "*.mp3"), ("Tất cả file", "*.*")],
+        }
+        init_dir = self._get_initial_input_dir()
+        if init_dir:
+            kwargs["initialdir"] = init_dir
+        paths = filedialog.askopenfilenames(**kwargs)
         if not paths:
             return
         self._add_merge_file_paths(list(paths))
@@ -1189,8 +1422,9 @@ class CutMergeApp(_BaseApp):
 
         self._refresh_merge_list()
         if not self.merge_output_var.get() and self.merge_items:
-            first_dir = os.path.dirname(self.merge_items[0].path)
-            self.merge_output_var.set(os.path.join(first_dir, "merged_output.mp3"))
+            self.merge_output_var.set(
+                self._suggest_output_path(self.merge_items[0].path, "merged_output.mp3")
+            )
 
         self._set_status(f"Đã thêm {added} file vào danh sách ghép.")
         if errors:
@@ -1256,15 +1490,17 @@ class CutMergeApp(_BaseApp):
 
     def _choose_merge_output(self) -> None:
         initial = self.merge_output_var.get()
-        initial_dir = os.path.dirname(initial) if initial else ""
+        initial_dir = self._get_initial_output_dir(initial)
         initial_file = os.path.basename(initial) if initial else "merged_output.mp3"
-        path = filedialog.asksaveasfilename(
-            title="Lưu file MP3 đã ghép",
-            defaultextension=".mp3",
-            initialdir=initial_dir,
-            initialfile=initial_file,
-            filetypes=[("Audio MP3", "*.mp3")],
-        )
+        kwargs: dict = {
+            "title": "Lưu file MP3 đã ghép",
+            "defaultextension": ".mp3",
+            "initialfile": initial_file,
+            "filetypes": [("Audio MP3", "*.mp3")],
+        }
+        if initial_dir:
+            kwargs["initialdir"] = initial_dir
+        path = filedialog.asksaveasfilename(**kwargs)
         if path:
             self.merge_output_var.set(path)
 
@@ -1323,10 +1559,14 @@ class CutMergeApp(_BaseApp):
 
     # ---------------------------------------------------------- Insert Actions
     def _choose_insert_base(self) -> None:
-        path = filedialog.askopenfilename(
-            title="Chọn file MP3 gốc để tách & chèn",
-            filetypes=[("Audio MP3", "*.mp3"), ("Tất cả file", "*.*")],
-        )
+        kwargs: dict = {
+            "title": "Chọn file MP3 gốc để tách & chèn",
+            "filetypes": [("Audio MP3", "*.mp3"), ("Tất cả file", "*.*")],
+        }
+        init_dir = self._get_initial_input_dir()
+        if init_dir:
+            kwargs["initialdir"] = init_dir
+        path = filedialog.askopenfilename(**kwargs)
         if not path:
             return
         self._load_insert_base(path)
@@ -1367,7 +1607,7 @@ class CutMergeApp(_BaseApp):
         self.split_time_var.set(format_time(info.duration / 2))
 
         src = Path(path)
-        self.insert_output_var.set(str(src.with_name(f"{src.stem}_inserted.mp3")))
+        self.insert_output_var.set(self._suggest_output_path(path, f"{src.stem}_inserted.mp3"))
 
         try:
             self.insert_player.load(path)
@@ -1536,10 +1776,14 @@ class CutMergeApp(_BaseApp):
         return len(self.insert_segments)
 
     def _insert_mp3_dialog(self) -> None:
-        paths = filedialog.askopenfilenames(
-            title="Chọn file MP3 để chèn",
-            filetypes=[("Audio MP3", "*.mp3"), ("Tất cả file", "*.*")],
-        )
+        kwargs: dict = {
+            "title": "Chọn file MP3 để chèn",
+            "filetypes": [("Audio MP3", "*.mp3"), ("Tất cả file", "*.*")],
+        }
+        init_dir = self._get_initial_input_dir()
+        if init_dir:
+            kwargs["initialdir"] = init_dir
+        paths = filedialog.askopenfilenames(**kwargs)
         if not paths:
             return
         self._insert_mp3_paths(list(paths))
@@ -1679,15 +1923,17 @@ class CutMergeApp(_BaseApp):
 
     def _choose_insert_output(self) -> None:
         initial = self.insert_output_var.get()
-        initial_dir = os.path.dirname(initial) if initial else ""
+        initial_dir = self._get_initial_output_dir(initial)
         initial_file = os.path.basename(initial) if initial else "output_inserted.mp3"
-        path = filedialog.asksaveasfilename(
-            title="Lưu file MP3 sau khi tách & chèn",
-            defaultextension=".mp3",
-            initialdir=initial_dir,
-            initialfile=initial_file,
-            filetypes=[("Audio MP3", "*.mp3")],
-        )
+        kwargs: dict = {
+            "title": "Lưu file MP3 sau khi tách & chèn",
+            "defaultextension": ".mp3",
+            "initialfile": initial_file,
+            "filetypes": [("Audio MP3", "*.mp3")],
+        }
+        if initial_dir:
+            kwargs["initialdir"] = initial_dir
+        path = filedialog.asksaveasfilename(**kwargs)
         if path:
             self.insert_output_var.set(path)
 
