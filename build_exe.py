@@ -14,6 +14,8 @@ import imageio_ffmpeg
 def main() -> None:
     project_root = Path(__file__).resolve().parent
     main_script = project_root / "main.py"
+    icon_path = project_root / "assets" / "app_icon.ico"
+    assets_dir = project_root / "assets"
     ffmpeg_src = Path(imageio_ffmpeg.get_ffmpeg_exe())
 
     if not ffmpeg_src.is_file():
@@ -35,6 +37,12 @@ def main() -> None:
             "--windowed",
             "--name",
             "CutAndMergeMP3",
+        ]
+        if icon_path.is_file():
+            cmd += ["--icon", str(icon_path)]
+        if assets_dir.is_dir():
+            cmd += ["--add-data", f"{assets_dir};assets"]
+        cmd += [
             "--add-binary",
             f"{ffmpeg_named};.",
             "--collect-data",

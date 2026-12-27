@@ -40,6 +40,14 @@ APP_SUBTITLE = "Công cụ cắt & ghép nối tiếp file MP3 đơn giản, nha
 BITRATE_OPTIONS = ["128k", "192k", "256k", "320k"]
 
 
+def _asset_path(rel_path: str) -> str:
+    """Resolve an asset path both from source and from a PyInstaller bundle."""
+    base = getattr(sys, "_MEIPASS", None)
+    if base:
+        return os.path.join(base, rel_path)
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), rel_path)
+
+
 def open_folder_and_select(file_path: str) -> None:
     """Open the containing folder in the system file manager."""
     abs_path = os.path.abspath(file_path)
@@ -78,6 +86,7 @@ class CutMergeApp(_BaseApp):
         self.title(APP_TITLE)
         self.geometry("960x740")
         self.minsize(860, 660)
+        self._apply_app_icon()
 
         # State
         self.player = AudioPlayer()
@@ -99,6 +108,22 @@ class CutMergeApp(_BaseApp):
         self._build_layout()
         self._setup_drag_and_drop()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def _apply_app_icon(self) -> None:
+        """Apply custom launcher icon to window title bar and taskbar."""
+        ico_path = _asset_path(os.path.join("assets", "app_icon.ico"))
+        png_path = _asset_path(os.path.join("assets", "app_icon.png"))
+        try:
+            if sys.platform == "win32" and os.path.isfile(ico_path):
+                self.iconbitmap(default=ico_path)
+                # Re-apply after CTk init finishes (CTk overrides default icon ~200ms later)
+                self.after(250, lambda: self.iconbitmap(ico_path))
+            elif os.path.isfile(png_path):
+                icon_img = tk.PhotoImage(file=png_path)
+                self.iconphoto(True, icon_img)
+                self._icon_img_ref = icon_img
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------ Layout
     def _build_layout(self) -> None:
